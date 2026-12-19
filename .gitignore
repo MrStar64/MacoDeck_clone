@@ -1,0 +1,15 @@
+# Build artifacts & signing keys
+macrodeck-android/build/
+*.apk
+*.ap_
+*.dex
+*.class
+*.keystore
+*.jks
+*.idsig
+
+# Unrelated/temporary files
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_dark">#121212</color>
+    <color name="surface">#1B1B22</color>
+    <color name="surface_elevated">#252530</color>
+    <color name="border">#323240</color>
+    <color name="accent">#4F8CFF</color>
+    <color name="accent_pressed">#3B76E6</color>
+    <color name="text_primary">#F4F5F7</color>
+    <color name="text_secondary">#9CA3B0</color>
+    <color name="status_ok">#34D399</color>
+    <color name="status_warn">#FBBF24</color>
+    <color name="status_err">#F87171</color>
+</resources>

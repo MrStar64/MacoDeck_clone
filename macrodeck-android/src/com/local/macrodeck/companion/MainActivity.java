@@ -2,9 +2,14 @@ package com.local.macrodeck.companion;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.graphics.Bitmap;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Build;
@@ -107,6 +112,12 @@ public class MainActivity extends Activity {
     private boolean deckLoadedOnce = false;
     private boolean currentLoadFailed = false;
     private boolean bridgeReloadAttempted = false;
+    private boolean isResumed = false;
+    private boolean isProbing = false;
+    private int autoRetryAttempt = 0;
+    private Runnable pendingRetryRunnable = null;
+    private ConnectivityManager connectivityManager = null;
+    private ConnectivityManager.NetworkCallback networkCallback = null;
     private X509Certificate pinnedCaCert = null;
     private String navBridgeScript = "";
     private volatile String latestNavStateJson = null;
@@ -360,6 +371,8 @@ public class MainActivity extends Activity {
                 super.onPageFinished(view, url);
                 if (!currentLoadFailed) {
                     deckLoadedOnce = true;
+                    autoRetryAttempt = 0;
+                    cancelPendingRetry();
                     showDeck();
                     ensureBridgeActive();
                 }
@@ -374,8 +387,15 @@ public class MainActivity extends Activity {
                     String desc = (error != null && error.getDescription() != null)
                             ? error.getDescription().toString()
                             : "Connection failed";
+                    // In Auto mode, try failing over (e.g. USB <-> Wi-Fi) before showing error overlay
+                    if ("auto".equals(selectedMode) && autoRetryAttempt == 0) {
+                        autoRetryAttempt = 1;
+                        connectSmart();
+                        return;
+                    }
                     showError("Connection lost (" + activeTransport.toUpperCase() + ")",
                             "Target: " + activeUrl + "\n" + desc);
+                    scheduleWakeRetry();
                 }
             }
 
@@ -420,9 +440,9 @@ public class MainActivity extends Activity {
 
         btnTrustCa.setOnClickListener(v -> fetchAndConfirmCa());
         btnTest.setOnClickListener(v -> runConnectionTest());
-        btnConnect.setOnClickListener(v -> { savePrefs(); connectSmart(); });
+        btnConnect.setOnClickListener(v -> { savePrefs(); autoRetryAttempt = 0; cancelPendingRetry(); connectSmart(); });
 
-        findViewById(R.id.btn_error_retry).setOnClickListener(v -> connectSmart());
+        findViewById(R.id.btn_error_retry).setOnClickListener(v -> { autoRetryAttempt = 0; cancelPendingRetry(); connectSmart(); });
         findViewById(R.id.btn_error_settings).setOnClickListener(v -> showSetup());
         btnErrorSwitch.setOnClickListener(v -> {
             if ("usb".equals(activeTransport)) {
@@ -625,34 +645,51 @@ public class MainActivity extends Activity {
         }
 
         // Auto mode: probe USB first, fall back to Wi-Fi
+        if (isProbing) return;
+        isProbing = true;
         setStatus("Detecting Macro Deck over USB / Wi-Fi…", R.color.status_warn);
         btnConnect.setEnabled(false);
 
         executor.execute(() -> {
-            MacroDeckClient.ProbeResult usb = MacroDeckClient.probeHttp(USB_HOST, httpPort, "USB", 1200);
-            if (usb.reachable) {
+            try {
+                MacroDeckClient.ProbeResult usb = MacroDeckClient.probeHttp(USB_HOST, httpPort, "USB", 1200);
+                if (usb.reachable) {
+                    mainHandler.post(() -> {
+                        isProbing = false;
+                        btnConnect.setEnabled(true);
+                        autoRetryAttempt = 0;
+                        cancelPendingRetry();
+                        connectDirect("usb", USB_HOST);
+                    });
+                    return;
+                }
+                MacroDeckClient.ProbeResult wifi = MacroDeckClient.probeHttp(wifiHost, httpPort, "Wi-Fi", 2500);
+                if (wifi.reachable) {
+                    mainHandler.post(() -> {
+                        isProbing = false;
+                        btnConnect.setEnabled(true);
+                        autoRetryAttempt = 0;
+                        cancelPendingRetry();
+                        connectDirect("wifi", wifiHost);
+                    });
+                    return;
+                }
                 mainHandler.post(() -> {
+                    isProbing = false;
                     btnConnect.setEnabled(true);
-                    connectDirect("usb", USB_HOST);
+                    String msg = "USB (" + USB_HOST + ":" + httpPort + ") and Wi-Fi (" + wifiHost + ":" + httpPort + ") are both unreachable.\n\n"
+                            + "• For USB: plug in cable, enable USB debugging, and run connect-usb.bat (or keep Macro Deck PC open).\n"
+                            + "• For Wi-Fi: ensure phone & PC share the same network and check the IP & Windows Firewall.";
+                    setStatus("No connection found. Retrying…", R.color.status_err);
+                    showError("Could not reach Macro Deck", msg);
+                    scheduleWakeRetry();
                 });
-                return;
-            }
-            MacroDeckClient.ProbeResult wifi = MacroDeckClient.probeHttp(wifiHost, httpPort, "Wi-Fi", 2500);
-            if (wifi.reachable) {
+            } catch (Exception e) {
                 mainHandler.post(() -> {
+                    isProbing = false;
                     btnConnect.setEnabled(true);
-                    connectDirect("wifi", wifiHost);
                 });
-                return;
             }
-            mainHandler.post(() -> {
-                btnConnect.setEnabled(true);
-                String msg = "USB (" + USB_HOST + ":" + httpPort + ") and Wi-Fi (" + wifiHost + ":" + httpPort + ") are both unreachable.\n\n"
-                        + "• For USB: plug in cable, enable USB debugging, and run connect-usb.bat (or keep Macro Deck PC open).\n"
-                        + "• For Wi-Fi: ensure phone & PC share the same network and check the IP & Windows Firewall.";
-                setStatus("No connection found. Check USB or Wi-Fi.", R.color.status_err);
-                showError("Could not reach Macro Deck", msg);
-            });
         });
     }
 
@@ -670,6 +707,7 @@ public class MainActivity extends Activity {
     }
 
     private void showSetup() {
+        cancelPendingRetry();
         setupPanel.setVisibility(View.VISIBLE);
         errorPanel.setVisibility(View.GONE);
         fabMenu.setVisibility(View.GONE);
@@ -1108,8 +1146,115 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void cancelPendingRetry() {
+        if (pendingRetryRunnable != null) {
+            mainHandler.removeCallbacks(pendingRetryRunnable);
+            pendingRetryRunnable = null;
+        }
+    }
+
+    private void scheduleWakeRetry() {
+        if (!isResumed || setupPanel.getVisibility() == View.VISIBLE) return;
+        if (autoRetryAttempt >= 4) return;
+        cancelPendingRetry();
+        final long[] delaysMs = {1500L, 2500L, 4000L, 6000L};
+        long delay = delaysMs[Math.min(autoRetryAttempt, delaysMs.length - 1)];
+        autoRetryAttempt++;
+        pendingRetryRunnable = () -> {
+            pendingRetryRunnable = null;
+            if (isResumed && errorPanel.getVisibility() == View.VISIBLE) {
+                Log.d(LOG_TAG, "Auto-retrying connection (attempt " + autoRetryAttempt + ")");
+                connectSmart();
+            }
+        };
+        mainHandler.postDelayed(pendingRetryRunnable, delay);
+    }
+
+    private void registerNetworkCallback() {
+        if (networkCallback != null) return;
+        try {
+            connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (connectivityManager == null) return;
+            NetworkRequest req = new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build();
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    mainHandler.post(() -> {
+                        if (isResumed && errorPanel.getVisibility() == View.VISIBLE) {
+                            Log.d(LOG_TAG, "Network available after wake; reconnecting");
+                            autoRetryAttempt = 0;
+                            cancelPendingRetry();
+                            connectSmart();
+                        }
+                    });
+                }
+            };
+            connectivityManager.registerNetworkCallback(req, networkCallback);
+        } catch (Exception e) {
+            Log.w(LOG_TAG, "NetworkCallback registration failed: " + e.getMessage());
+        }
+    }
+
+    private void unregisterNetworkCallback() {
+        if (connectivityManager != null && networkCallback != null) {
+            try {
+                connectivityManager.unregisterNetworkCallback(networkCallback);
+            } catch (Exception ignored) {
+            }
+            networkCallback = null;
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        isResumed = true;
+        if (webView != null) {
+            webView.onResume();
+        }
+        registerNetworkCallback();
+
+        if (setupPanel.getVisibility() == View.VISIBLE) return;
+
+        if (errorPanel.getVisibility() == View.VISIBLE || currentLoadFailed) {
+            Log.d(LOG_TAG, "Resumed on error state; reconnecting");
+            autoRetryAttempt = 0;
+            cancelPendingRetry();
+            connectSmart();
+            return;
+        }
+
+        // Verify current transport is still reachable after sleep; failover in Auto mode if needed
+        if (deckLoadedOnce && activeUrl != null && !isProbing) {
+            final String hostToCheck = activeHost;
+            final int portToCheck = getHttpPort();
+            final String transport = activeTransport;
+            executor.execute(() -> {
+                MacroDeckClient.ProbeResult probe = MacroDeckClient.probeHttp(hostToCheck, portToCheck, transport, 1200);
+                mainHandler.post(() -> {
+                    if (!isResumed || setupPanel.getVisibility() == View.VISIBLE) return;
+                    if (!probe.reachable) {
+                        Log.d(LOG_TAG, "Active transport unreachable after sleep; reconnecting");
+                        autoRetryAttempt = 0;
+                        connectSmart();
+                    } else if (webView != null) {
+                        webView.evaluateJavascript("window.__mdNav && window.__mdNav.refresh && window.__mdNav.refresh();", null);
+                    }
+                });
+            });
+        }
+    }
+
     @Override
     protected void onPause() {
+        isResumed = false;
+        cancelPendingRetry();
+        unregisterNetworkCallback();
+        if (webView != null) {
+            webView.onPause();
+        }
         super.onPause();
         CookieManager.getInstance().flush();
     }

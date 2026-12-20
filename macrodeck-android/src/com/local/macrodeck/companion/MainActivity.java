@@ -269,8 +269,12 @@ public class MainActivity extends Activity {
         s.setDisplayZoomControls(false);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        if (Build.VERSION.SDK_INT >= 23) {
+            s.setOffscreenPreRaster(true);
+        }
         if (Build.VERSION.SDK_INT >= 26) {
             s.setSafeBrowsingEnabled(false);
+            webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
         }
 
         CookieManager cm = CookieManager.getInstance();

@@ -15,6 +15,7 @@ function Ensure-Reverse {
     $hasHttp = $rev -match "tcp:$HttpPort\s+tcp:$HttpPort"
     $hasHttps = $rev -match "tcp:$HttpsPort\s+tcp:$HttpsPort"
     if (-not $hasHttp -or -not $hasHttps) {
+        & adb shell svc usb setScreenUnlockedFunctions mtp 2>$null | Out-Null
         & adb reverse "tcp:$HttpPort" "tcp:$HttpPort" | Out-Null
         & adb reverse "tcp:$HttpsPort" "tcp:$HttpsPort" | Out-Null
         Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Restored adb reverse tcp:$HttpPort and tcp:$HttpsPort"

@@ -694,6 +694,7 @@ public class MainActivity extends Activity {
     }
 
     private void connectDirect(String transport, String host) {
+        String prevUrl = activeUrl;
         activeTransport = transport;
         activeHost = host;
         boolean useHttps = switchHttps.isChecked() && pinnedCaCert != null;
@@ -701,6 +702,13 @@ public class MainActivity extends Activity {
         activeUrl = (useHttps ? "https://" : "http://") + host + ":" + port + "/";
 
         fabMenu.setText("usb".equals(transport) ? "USB" : "WI-FI");
+        // If already loaded on this exact URL without an error, just reveal the deck & refresh state
+        if (deckLoadedOnce && !currentLoadFailed && activeUrl.equals(prevUrl)
+                && webView.getUrl() != null && webView.getUrl().startsWith(activeUrl)) {
+            showDeck();
+            webView.evaluateJavascript("window.__mdNav && window.__mdNav.refresh && window.__mdNav.refresh();", null);
+            return;
+        }
         currentLoadFailed = false;
         showDeck();
         webView.loadUrl(activeUrl);
@@ -1057,6 +1065,14 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void onStateChanged(String json) {
             latestNavStateJson = json;
+            mainHandler.post(() -> {
+                if (errorPanel != null && errorPanel.getVisibility() == View.VISIBLE) {
+                    currentLoadFailed = false;
+                    autoRetryAttempt = 0;
+                    cancelPendingRetry();
+                    showDeck();
+                }
+            });
         }
 
         @JavascriptInterface
@@ -1155,9 +1171,8 @@ public class MainActivity extends Activity {
 
     private void scheduleWakeRetry() {
         if (!isResumed || setupPanel.getVisibility() == View.VISIBLE) return;
-        if (autoRetryAttempt >= 4) return;
         cancelPendingRetry();
-        final long[] delaysMs = {1500L, 2500L, 4000L, 6000L};
+        final long[] delaysMs = {1500L, 2500L, 4000L, 5000L};
         long delay = delaysMs[Math.min(autoRetryAttempt, delaysMs.length - 1)];
         autoRetryAttempt++;
         pendingRetryRunnable = () -> {
@@ -1226,21 +1241,31 @@ public class MainActivity extends Activity {
             return;
         }
 
-        // Verify current transport is still reachable after sleep; failover in Auto mode if needed
+        // Verify current transport is still reachable after sleep; give USB/Wi-Fi a brief grace period before failing over
         if (deckLoadedOnce && activeUrl != null && !isProbing) {
             final String hostToCheck = activeHost;
             final int portToCheck = getHttpPort();
             final String transport = activeTransport;
             executor.execute(() -> {
                 MacroDeckClient.ProbeResult probe = MacroDeckClient.probeHttp(hostToCheck, portToCheck, transport, 1200);
+                if (!probe.reachable) {
+                    try { Thread.sleep(900); } catch (InterruptedException ignored) {}
+                    probe = MacroDeckClient.probeHttp(hostToCheck, portToCheck, transport, 1200);
+                }
+                final boolean ok = probe.reachable;
                 mainHandler.post(() -> {
                     if (!isResumed || setupPanel.getVisibility() == View.VISIBLE) return;
-                    if (!probe.reachable) {
+                    if (!ok) {
                         Log.d(LOG_TAG, "Active transport unreachable after sleep; reconnecting");
                         autoRetryAttempt = 0;
                         connectSmart();
-                    } else if (webView != null) {
-                        webView.evaluateJavascript("window.__mdNav && window.__mdNav.refresh && window.__mdNav.refresh();", null);
+                    } else {
+                        if (errorPanel.getVisibility() == View.VISIBLE) {
+                            showDeck();
+                        }
+                        if (webView != null) {
+                            webView.evaluateJavascript("window.__mdNav && window.__mdNav.refresh && window.__mdNav.refresh();", null);
+                        }
                     }
                 });
             });

@@ -414,23 +414,136 @@
   }
 
   var currentDragX = 0;
+  var pageSnapshotCache = {};
+  var dragAdjGhost = null;
+  var dragAdjDir = 0;
+
+  function cacheKey(pid, fid) {
+    return (pid || '') + ':' + (fid || '');
+  }
+
+  function saveCurrentPageSnapshot() {
+    try {
+      ensureActiveSelection();
+      if (!state.activeFolderId) return;
+      var deck = getDeckEl();
+      if (!deck) return;
+      var snap = cloneDeckSnapshot(deck, 0);
+      if (snap) {
+        pageSnapshotCache[cacheKey(state.activeProfileId, state.activeFolderId)] = snap;
+      }
+    } catch (e) {}
+  }
+
+  function getTargetInfo(delta, fingers) {
+    ensureActiveSelection();
+    if (fingers >= 2) {
+      if (state.profiles.length < 2) return null;
+      var pidx = state.profiles.findIndex(function (p) { return p.id === state.activeProfileId; });
+      if (pidx < 0) pidx = 0;
+      var pnext = pidx + delta;
+      if (pnext < 0 || pnext >= state.profiles.length) return null;
+      var prof = state.profiles[pnext];
+      var pfolders = sortByOrder(state.foldersByProfile[prof.id] || []);
+      var pf = pfolders.find(function (f) { return f.isDefault; }) || pfolders[0];
+      return pf ? { profileId: prof.id, folderId: pf.id } : null;
+    }
+    var siblings = getSiblingFolders();
+    if (siblings.length >= 2) {
+      var idx = siblings.findIndex(function (f) { return f.id === state.activeFolderId; });
+      if (idx < 0) idx = 0;
+      var next = idx + delta;
+      if (next < 0 || next >= siblings.length) return null;
+      return { profileId: state.activeProfileId, folderId: siblings[next].id };
+    }
+    if (state.profiles.length >= 2) {
+      return getTargetInfo(delta, 2);
+    }
+    return null;
+  }
+
+  function clearDragAdjGhost() {
+    if (dragAdjGhost && dragAdjGhost.parentNode) {
+      dragAdjGhost.parentNode.removeChild(dragAdjGhost);
+    }
+    dragAdjGhost = null;
+    dragAdjDir = 0;
+  }
+
+  function ensureDragAdjGhost(dir, fingers, width) {
+    if (dragAdjGhost && dragAdjDir === dir) return dragAdjGhost;
+    clearDragAdjGhost();
+    var info = getTargetInfo(dir, fingers);
+    if (!info) return null;
+    var cached = pageSnapshotCache[cacheKey(info.profileId, info.folderId)];
+    if (!cached) return null;
+    var clone = cached.cloneNode(true);
+    var origCanvases = cached.querySelectorAll ? cached.querySelectorAll('canvas') : [];
+    var cloneCanvases = clone.querySelectorAll ? clone.querySelectorAll('canvas') : [];
+    for (var i = 0; i < origCanvases.length && i < cloneCanvases.length; i++) {
+      try {
+        var ctx = cloneCanvases[i].getContext('2d');
+        if (ctx) ctx.drawImage(origCanvases[i], 0, 0);
+      } catch (e) {}
+    }
+    clone.style.background = '#121212';
+    clone.style.zIndex = '2147483641';
+    clone.style.transform = 'translate3d(' + (currentDragX + dir * width).toFixed(1) + 'px, 0, 0)';
+    if (document.body) {
+      document.body.appendChild(clone);
+      dragAdjGhost = clone;
+      dragAdjDir = dir;
+    }
+    return dragAdjGhost;
+  }
 
   function resetDeckTransform(deck, animate) {
-    if (!deck) return;
     var fromX = currentDragX;
+    var adj = dragAdjGhost;
+    var adjDir = dragAdjDir;
+    dragAdjGhost = null;
+    dragAdjDir = 0;
     currentDragX = 0;
-    deck.style.transition = 'none';
-    if (animate && typeof deck.animate === 'function' && Math.abs(fromX) > 1) {
-      deck.style.transform = '';
-      deck.animate(
-        [
-          { transform: 'translate3d(' + fromX.toFixed(1) + 'px, 0, 0)' },
-          { transform: 'translate3d(0, 0, 0)' }
-        ],
-        { duration: 190, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
-      );
-    } else {
-      deck.style.transform = '';
+    var width = Math.max(window.innerWidth || 800, 320);
+
+    if (deck) {
+      deck.style.transition = 'none';
+      if (animate && typeof deck.animate === 'function' && Math.abs(fromX) > 1) {
+        deck.style.transform = '';
+        var easing = 'cubic-bezier(0.22, 1, 0.36, 1)';
+        var syncTime = (document.timeline && typeof document.timeline.currentTime === 'number')
+          ? document.timeline.currentTime
+          : null;
+        var backAnim = deck.animate(
+          [
+            { transform: 'translate3d(' + fromX.toFixed(1) + 'px, 0, 0)' },
+            { transform: 'translate3d(0, 0, 0)' }
+          ],
+          { duration: 190, easing: easing }
+        );
+        if (syncTime !== null) backAnim.startTime = syncTime;
+
+        if (adj && typeof adj.animate === 'function') {
+          adj.style.transform = '';
+          var adjAnim = adj.animate(
+            [
+              { transform: 'translate3d(' + (fromX + adjDir * width).toFixed(1) + 'px, 0, 0)' },
+              { transform: 'translate3d(' + (adjDir * width) + 'px, 0, 0)' }
+            ],
+            { duration: 190, easing: easing, fill: 'forwards' }
+          );
+          if (syncTime !== null) adjAnim.startTime = syncTime;
+          adjAnim.onfinish = function () { if (adj.parentNode) adj.parentNode.removeChild(adj); };
+          adjAnim.oncancel = function () { if (adj.parentNode) adj.parentNode.removeChild(adj); };
+        } else if (adj && adj.parentNode) {
+          adj.parentNode.removeChild(adj);
+        }
+      } else {
+        deck.style.transform = '';
+        if (adj && adj.parentNode) adj.parentNode.removeChild(adj);
+      }
+    } else if (adj && adj.parentNode) {
+      adj.parentNode.removeChild(adj);
     }
   }
 
@@ -474,6 +587,7 @@
     if (state.isTransitioning) return false;
     var deck = getDeckEl();
     if (!deck) {
+      clearDragAdjGhost();
       currentDragX = 0;
       return sendNavigationRaw(payload);
     }
@@ -485,13 +599,26 @@
     var startX = currentDragX;
     currentDragX = 0;
 
+    // Save fresh snapshot of outgoing page before swapping
+    saveCurrentPageSnapshot();
+
+    // Reuse already-mounted adjacent ghost if it matches the swipe direction (zero-frame handoff!)
+    var inGhost = (dragAdjGhost && dragAdjDir === dir) ? dragAdjGhost : null;
+    if (inGhost) {
+      dragAdjGhost = null;
+      dragAdjDir = 0;
+    } else {
+      clearDragAdjGhost();
+    }
+
     // Snapshot outgoing deck at its current drag position so there is NEVER a black gap
     var ghost = cloneDeckSnapshot(deck, startX);
     if (ghost && document.body) {
+      ghost.style.background = '#121212';
       document.body.appendChild(ghost);
     }
 
-    // Clear drag transform on real deck and swap to the new page immediately underneath/offscreen
+    // Clear drag transform on real deck and swap to the new page underneath
     deck.style.transition = 'none';
     deck.style.transform = '';
 
@@ -504,7 +631,9 @@
       clearTimeout(unlockTimer);
       if (document.body) document.body.classList.remove('md-animating');
       if (ghost && ghost.parentNode) ghost.parentNode.removeChild(ghost);
+      if (inGhost && inGhost.parentNode) inGhost.parentNode.removeChild(inGhost);
       state.isTransitioning = false;
+      setTimeout(saveCurrentPageSnapshot, 220);
     }
 
     var ok = sendNavigationRaw(payload);
@@ -516,16 +645,49 @@
     var targetDeck = getDeckEl() || deck;
     var inStartX = startX + dir * width;
     var outEndX = -dir * width;
+    var remain = Math.max(0.32, Math.min(1, Math.abs(inStartX) / width));
+    var duration = Math.round(215 * remain);
+    var easing = 'cubic-bezier(0.16, 1, 0.3, 1)';
+
+    // Fast path: inGhost is already mounted & painted next to ghost -> ZERO frame wait!
+    if (inGhost && typeof inGhost.animate === 'function') {
+      pinVisibleImages(targetDeck);
+      var syncTimeFast = (document.timeline && typeof document.timeline.currentTime === 'number')
+        ? document.timeline.currentTime
+        : null;
+
+      inGhost.style.transform = '';
+      var fastInAnim = inGhost.animate(
+        [
+          { transform: 'translate3d(' + inStartX.toFixed(1) + 'px, 0, 0)' },
+          { transform: 'translate3d(0, 0, 0)' }
+        ],
+        { duration: duration, easing: easing, fill: 'forwards' }
+      );
+      if (syncTimeFast !== null) fastInAnim.startTime = syncTimeFast;
+
+      if (ghost && typeof ghost.animate === 'function') {
+        ghost.style.transform = '';
+        var fastOutAnim = ghost.animate(
+          [
+            { transform: 'translate3d(' + startX.toFixed(1) + 'px, 0, 0)' },
+            { transform: 'translate3d(' + outEndX + 'px, 0, 0)' }
+          ],
+          { duration: duration, easing: easing, fill: 'forwards' }
+        );
+        if (syncTimeFast !== null) fastOutAnim.startTime = syncTimeFast;
+      }
+      fastInAnim.onfinish = finishCleanup;
+      fastInAnim.oncancel = finishCleanup;
+      return true;
+    }
+
+    // Fallback for first-ever visit to an uncached page
     targetDeck.style.transition = 'none';
     targetDeck.style.transform = 'translate3d(' + inStartX.toFixed(1) + 'px, 0, 0)';
     pinVisibleImages(targetDeck);
 
-    // Commit targetDeck layout in one frame, then slide both edge-to-edge in lockstep (pure translate3d, zero overdraw)
     requestAnimationFrame(function () {
-      var remain = Math.max(0.35, Math.min(1, Math.abs(inStartX) / width));
-      var duration = Math.round(220 * remain);
-      var easing = 'cubic-bezier(0.16, 1, 0.3, 1)';
-
       if (typeof targetDeck.animate === 'function') {
         targetDeck.style.transform = '';
         var syncTime = (document.timeline && typeof document.timeline.currentTime === 'number')
@@ -743,6 +905,11 @@
       var scaledDx = atBoundary ? (dx * 0.22) : dx;
       var maxPull = atBoundary ? (width * 0.16) : (width * 0.85);
       currentDragX = Math.max(-maxPull, Math.min(maxPull, scaledDx));
+      if (!atBoundary) {
+        ensureDragAdjGhost(dragDelta, gesture.fingers, width);
+      } else {
+        clearDragAdjGhost();
+      }
       if (!dragRafId) {
         var targetDeck = gesture.deck;
         dragRafId = requestAnimationFrame(function () {
@@ -750,6 +917,10 @@
           if (gesture && gesture.dragging && targetDeck) {
             targetDeck.style.transition = 'none';
             targetDeck.style.transform = 'translate3d(' + currentDragX.toFixed(1) + 'px, 0, 0)';
+            if (dragAdjGhost) {
+              dragAdjGhost.style.transition = 'none';
+              dragAdjGhost.style.transform = 'translate3d(' + (currentDragX + dragAdjDir * width).toFixed(1) + 'px, 0, 0)';
+            }
           }
         });
       }
@@ -814,5 +985,5 @@
     pinnedIconCount: function () { return pinnedImages.size; }
   };
 
-  safeLog('bridge v2.9 installed (paused-idle-anim during slide + 60fps)');
+  safeLog('bridge v2.10 installed (continuous side-by-side ViewPager slide)');
 })();

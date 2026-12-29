@@ -47,6 +47,7 @@
     style.textContent = [
       'html, body { overflow: hidden !important; overscroll-behavior: none !important; touch-action: manipulation; }',
       '.wc-deck { will-change: transform; transform: translate3d(0,0,0); backface-visibility: hidden; }',
+      '.widget-list > *:not(.widget-list-jump) { content-visibility: auto; contain-intrinsic-size: auto 48px; }',
       'body.md-animating .deck-grid-tile { box-shadow: none !important; }',
       'body.md-animating *, body.md-animating *::before, body.md-animating *::after { animation-play-state: paused !important; }'
     ].join('\n');
@@ -188,6 +189,73 @@
     }
   }
 
+  // ---- Viewport Windowing for .widget-list ----
+  var OVERSCAN_PX = 160;
+
+  function updateListWindow(listEl) {
+    if (!listEl || !listEl.children) return;
+    var horizontal = listEl.classList.contains('widget-list-horizontal');
+    var viewStart = horizontal ? listEl.scrollLeft : listEl.scrollTop;
+    var viewSize = horizontal ? listEl.clientWidth : listEl.clientHeight;
+    if (viewSize <= 0) return;
+
+    var minBound = viewStart - OVERSCAN_PX;
+    var maxBound = viewStart + viewSize + OVERSCAN_PX;
+    var children = listEl.children;
+
+    for (var i = 0; i < children.length; i++) {
+      var child = children[i];
+      if (child.classList && child.classList.contains('widget-list-jump')) continue;
+      var start = horizontal ? child.offsetLeft : child.offsetTop;
+      var size = horizontal ? child.offsetWidth : child.offsetHeight;
+      var end = start + size;
+      var inWindow = end >= minBound && start <= maxBound;
+
+      if (inWindow) {
+        if (child.dataset.mdCulled === '1') {
+          child.style.visibility = '';
+          child.style.contentVisibility = '';
+          delete child.dataset.mdCulled;
+        }
+      } else if (size > 0 && child.dataset.mdCulled !== '1') {
+        if (horizontal) {
+          child.style.containIntrinsicWidth = size + 'px';
+        } else {
+          child.style.containIntrinsicHeight = size + 'px';
+        }
+        child.style.contentVisibility = 'hidden';
+        child.style.visibility = 'hidden';
+        child.dataset.mdCulled = '1';
+      }
+    }
+  }
+
+  function attachListVirtualization(root) {
+    try {
+      var scope = root && root.querySelectorAll ? root : document;
+      var lists = scope.querySelectorAll('.widget-list');
+      for (var i = 0; i < lists.length; i++) {
+        var listEl = lists[i];
+        if (!listEl.dataset.mdWinAttached) {
+          listEl.dataset.mdWinAttached = '1';
+          (function (el) {
+            var rafPending = 0;
+            el.addEventListener('scroll', function () {
+              if (rafPending) return;
+              rafPending = requestAnimationFrame(function () {
+                rafPending = 0;
+                updateListWindow(el);
+              });
+            }, { passive: true });
+          })(listEl);
+        }
+        if (listEl.children && listEl.children.length > 12) {
+          updateListWindow(listEl);
+        }
+      }
+    } catch (e) {}
+  }
+
   function pinVisibleImages(root) {
     try {
       var scope = root && root.querySelectorAll ? root : document;
@@ -201,6 +269,7 @@
           pinIconUrl(src);
         }
       }
+      attachListVirtualization(scope);
     } catch (e) {}
   }
 
@@ -985,5 +1054,5 @@
     pinnedIconCount: function () { return pinnedImages.size; }
   };
 
-  safeLog('bridge v2.10 installed (continuous side-by-side ViewPager slide)');
+  safeLog('bridge v2.11 installed (windowed list + tile containment + ViewPager slide)');
 })();
